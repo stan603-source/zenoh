@@ -472,6 +472,11 @@ impl<'a, 'b: 'a> AcceptFsm for &'a mut AcceptLink<'b> {
                 );
                 match reason {
                     close::reason::MAX_LINKS => tracing::debug!("{}", e),
+                    // LOOM ZEN-007: the opener aborted after our InitAck and
+                    // logs its own cause. The usual cause is a peer dialling a
+                    // gossiped Zenoh ID of our previous incarnation after a
+                    // restart, which is expected; keep it visible below ERROR.
+                    close::reason::INVALID => tracing::warn!("{}", e),
                     _ => tracing::error!("{}", e),
                 }
                 return Err((e.into(), Some(reason)));
