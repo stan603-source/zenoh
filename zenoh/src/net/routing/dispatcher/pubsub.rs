@@ -60,6 +60,11 @@ impl Face {
             let hats = &mut tables.hats;
             let region = self.state.region;
 
+            if !hats[region].knows_declaration_source(&self.state, node_id) {
+                Resource::clean(&mut res);
+                return;
+            }
+
             let mut ctx = DispatcherContext {
                 tables_lock: &self.tables,
                 tables: &mut tables.data,

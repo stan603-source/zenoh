@@ -81,6 +81,11 @@ impl Face {
         self.with_mapped_expr(expr, |tables, mut res| {
             let region = self.state.region;
 
+            if !tables.hats[region].knows_declaration_source(&self.state, node_id) {
+                Resource::clean(&mut res);
+                return;
+            }
+
             let mut ctx = DispatcherContext {
                 tables_lock: &self.tables,
                 tables: &mut tables.data,

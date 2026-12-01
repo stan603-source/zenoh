@@ -469,3 +469,129 @@ fn test_router_disconnect_undeclares_token() {
 
     assert_eq!(r2s.recorder().undeclared_tokens().len(), 1);
 }
+
+/// ZEN-012: a router must not keep entities sourced by a router it has already removed from its
+/// link-state graph.
+///
+/// Routers A, B, C, D with links A-B, A-C, B-C, B-D and C-D. A declares a token, a subscriber and a
+/// queryable, then dies. The messages are delivered in this order:
+///
+/// 1. B loses its link to A; A stays reachable for B through C.
+/// 2. C receives B's link state. In C's tree rooted at A, B is now a child of C, so C sends A's
+///    sourced declarations to B (they wait on the C->B link).
+/// 3. C loses its link to A and removes A; its link state reaches B first through D.
+/// 4. B removes A and undeclares A's entities to its session.
+/// 5. C's sourced declarations for A, sent in step 2, reach B.
+///
+/// Nobody undeclares them again, since every router has already removed A, so B must drop them.
+#[test]
+fn test_router_drops_sourced_declarations_of_removed_router() {
+    use zenoh_transport::TransportPeerEventHandler;
+
+    const KEY_EXPR: &str = "k";
+
+    try_init_tracing_subscriber();
+
+    let router = || {
+        HarnessBuilder::new()
+            .mode(WhatAmI::Router)
+            .subregions([Region::Local])
+            .build()
+    };
+    let (ra, rb, rc, rd) = (router(), router(), router(), router());
+    let connect = |a, b| {
+        Connection {
+            a,
+            b,
+            a2b: FaceDef::default().mode(WhatAmI::Router),
+            b2a: FaceDef::default().mode(WhatAmI::Router),
+        }
+        .establish()
+    };
+    let mut a_b = connect(&ra, &rb);
+    let mut a_c = connect(&ra, &rc);
+    let mut b_c = connect(&rb, &rc);
+    let mut b_d = connect(&rb, &rd);
+    let mut c_d = connect(&rc, &rd);
+    EstablishedConnection::bi_fwd_many_unbounded([
+        &mut a_b, &mut a_c, &mut b_c, &mut b_d, &mut c_d,
+    ]);
+
+    let as_ = ra.new_session();
+    let bs = rb.new_session();
+
+    bs.interest(1, InterestMode::Future, InterestOptions::TOKENS, KEY_EXPR);
+    bs.interest(
+        3,
+        InterestMode::Future,
+        InterestOptions::SUBSCRIBERS,
+        KEY_EXPR,
+    );
+    bs.interest(
+        4,
+        InterestMode::Future,
+        InterestOptions::QUERYABLES,
+        KEY_EXPR,
+    );
+    as_.declare_token(None, 1, KEY_EXPR);
+    as_.declare_subscriber(None, 1, KEY_EXPR);
+    as_.declare_queryable(None, 1, KEY_EXPR, QueryableInfoType::DEFAULT);
+    EstablishedConnection::bi_fwd_many_unbounded([
+        &mut a_b, &mut a_c, &mut b_c, &mut b_d, &mut c_d,
+    ]);
+
+    assert_eq!(bs.recorder().tokens().len(), 1);
+    assert_eq!(bs.recorder().subscribers().len(), 1);
+    assert_eq!(bs.recorder().queryables().len(), 1);
+    bs.recorder().clear();
+
+    // 1. B loses A (A is dead: nothing A sends is forwarded from here on).
+    a_b.b2a.demux.as_ref().unwrap().closed();
+    // 2. C processes B's link state and sends A's sourced declarations to B.
+    let c_to_b = |r: &super::RecordingPrimitives| {
+        (
+            r.tokens().len(),
+            r.subscribers().len(),
+            r.queryables().len(),
+        )
+    };
+    let (t, s, q) = c_to_b(b_c.b2a.recorder());
+    b_c.fwd();
+    assert_eq!(
+        c_to_b(b_c.b2a.recorder()),
+        (t + 1, s + 1, q + 1),
+        "C should have sent A's sourced declarations to B; the ordering this test needs did not occur"
+    );
+    // 3. C loses A; its link state reaches D, and D relays it to B.
+    a_c.b2a.demux.as_ref().unwrap().closed();
+    c_d.fwd();
+    b_d.rev_fwd();
+    // 4. B has removed A and undeclared A's entities.
+    assert_eq!(bs.recorder().undeclared_tokens().len(), 1);
+    assert_eq!(bs.recorder().undeclared_subscribers().len(), 1);
+    assert_eq!(bs.recorder().undeclared_queryables().len(), 1);
+    bs.recorder().clear();
+    // 5. C's earlier declarations for A reach B, then everything else settles.
+    EstablishedConnection::bi_fwd_many_unbounded([&mut b_c, &mut b_d, &mut c_d]);
+
+    assert!(
+        bs.recorder().tokens().is_empty(),
+        "B redeclared the token of removed router A"
+    );
+    assert!(
+        bs.recorder().subscribers().is_empty(),
+        "B redeclared the subscriber of removed router A"
+    );
+    assert!(
+        bs.recorder().queryables().is_empty(),
+        "B redeclared the queryable of removed router A"
+    );
+
+    // A liveliness get on B returns nothing.
+    bs.interest(2, InterestMode::Current, InterestOptions::TOKENS, KEY_EXPR);
+    EstablishedConnection::bi_fwd_many_unbounded([&mut b_c, &mut b_d, &mut c_d]);
+    assert!(
+        bs.recorder().tokens().is_empty(),
+        "a liveliness get on B returned the token of removed router A"
+    );
+}

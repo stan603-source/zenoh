@@ -53,8 +53,13 @@ impl Face {
             return;
         }
 
-        self.with_mapped_expr(expr, |tables, res| {
+        self.with_mapped_expr(expr, |tables, mut res| {
             let region = self.state.region;
+
+            if !tables.hats[region].knows_declaration_source(&self.state, node_id) {
+                Resource::clean(&mut res);
+                return;
+            }
 
             macro_rules! ctx {
                 () => {

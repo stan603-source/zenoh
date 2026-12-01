@@ -567,6 +567,30 @@ impl HatBaseTrait for Hat {
         self.get_router(src, node_id)
     }
 
+    /// A router's sourced declarations are removed when the router leaves the link-state graph
+    /// (see `unregister_router_entities`), and no undeclaration follows. A declaration for a router
+    /// that has already left can still arrive from a neighbor whose graph was stale when it sent
+    /// it; recording it would leave it in place for good.
+    fn knows_declaration_source(&self, src: &FaceState, node_id: NodeId) -> bool {
+        let net = self.net();
+        let Some(router) = net
+            .get_link(self.face_hat(src).link_id)
+            .and_then(|link| link.get_zid(&(node_id as u64)))
+        else {
+            // Unknown routing context: `register_*` reports it, as before.
+            return true;
+        };
+        let known = net.get_idx(router).is_some();
+        if !known {
+            tracing::debug!(
+                %router,
+                face = %src,
+                "Dropping declaration sourced by a router absent from the link-state graph"
+            );
+        }
+        known
+    }
+
     #[tracing::instrument(level = "trace", skip(_tables), ret)]
     fn gateways_of(&self, _tables: &TablesData, zid: &ZenohIdProto) -> Option<Vec<ZenohIdProto>> {
         debug_assert!(self.region().bound().is_south());

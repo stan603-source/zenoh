@@ -253,6 +253,12 @@ pub(crate) trait HatBaseTrait: Any {
     /// Converts a message source [`NodeId`] and its source [`FaceState`] into the source [`ZenohIdProto`].
     fn remote_node_id_to_zid(&self, src: &FaceState, node_id: NodeId) -> Option<ZenohIdProto>;
 
+    /// Returns `false` if a declaration received on `src` with source `node_id` must be dropped
+    /// because this hat no longer knows its source node.
+    fn knows_declaration_source(&self, _src: &FaceState, _node_id: NodeId) -> bool {
+        true
+    }
+
     /// Returns the list of `zid`'s gateways. Assumes the hat is south-bound.
     fn gateways_of(&self, tables: &TablesData, zid: &ZenohIdProto) -> Option<Vec<ZenohIdProto>>;
 
