@@ -40,6 +40,21 @@ pub(crate) type TransportError = (zenoh_result::Error, Arc<dyn TransportUnicastT
 pub(crate) enum InitTransportError {
     Link(Box<LinkError>),
     Transport(TransportError),
+    /// The existing transport is closed and did not take the link: retry once it is deleted.
+    Closed(Box<LinkUnicastWithOpenAck>, Arc<dyn TransportUnicastTrait>),
+}
+
+pub(crate) enum AddLinkError {
+    /// The link is refused and must be closed with the given reason.
+    Link(LinkError),
+    /// The transport is closed and is being deleted: the link was not used.
+    Closed(LinkUnicastWithOpenAck),
+}
+
+impl From<LinkError> for AddLinkError {
+    fn from(e: LinkError) -> Self {
+        AddLinkError::Link(e)
+    }
 }
 
 pub(crate) type AddLinkResult<'a> = Result<
@@ -49,7 +64,7 @@ pub(crate) type AddLinkResult<'a> = Result<
         MaybeOpenAck,
         AsyncMutexGuard<'a, TransportStatus>,
     ),
-    LinkError,
+    AddLinkError,
 >;
 pub(crate) type InitTransportResult = Result<Arc<dyn TransportUnicastTrait>, InitTransportError>;
 
@@ -111,6 +126,9 @@ pub(crate) trait TransportUnicastTrait: Send + Sync {
     /// link is closed and the transport remains alive. If this is the last
     /// link, the entire transport is closed.
     async fn close_link(&self, link: Link) -> ZResult<()>;
+
+    /// Completes once the transport is closed and removed from the manager.
+    async fn deleted(&self);
 
     fn add_debug_fields<'a, 'b: 'a, 'c>(
         &self,

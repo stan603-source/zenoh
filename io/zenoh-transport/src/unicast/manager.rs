@@ -42,7 +42,7 @@ use crate::unicast::establishment::ext::multilink::MultiLink;
 use crate::{
     unicast::{
         lowlatency::transport::TransportUnicastLowlatency,
-        transport_unicast_inner::{InitTransportError, TransportUnicastTrait},
+        transport_unicast_inner::{AddLinkError, InitTransportError, TransportUnicastTrait},
         universal::transport::TransportUnicastUniversal,
         TransportConfigUnicast, TransportUnicast,
     },
@@ -521,10 +521,19 @@ impl TransportManager {
         }
 
         // Add the link to the transport
-        let (start_tx, start_rx, ack, add_link_guard) = transport
+        let (start_tx, start_rx, ack, add_link_guard) = match transport
             .add_link(link, other_initial_sn, other_lease)
             .await
-            .map_err(|e| InitTransportError::Link(Box::new(e)))?;
+        {
+            Ok(val) => val,
+            Err(AddLinkError::Link(e)) => return Err(InitTransportError::Link(Box::new(e))),
+            Err(AddLinkError::Closed(link)) => {
+                return Err(InitTransportError::Closed(
+                    Box::new(link),
+                    transport.clone(),
+                ))
+            }
+        };
 
         // complete establish procedure
         let c_link = ack.link();
@@ -710,9 +719,20 @@ impl TransportManager {
         let (start_tx, start_rx, ack, add_link_guard) =
             match t.add_link(link, other_initial_sn, other_lease).await {
                 Ok(val) => val,
-                Err(e) => {
+                Err(AddLinkError::Link(e)) => {
                     let _ = t.close(e.3).await;
                     return Err(InitTransportError::Link(Box::new(e)));
+                }
+                // Not reachable: nothing else can close a transport that is not published yet
+                Err(AddLinkError::Closed(link)) => {
+                    let e = zerror!("New transport with peer {} is closed", config.zid);
+                    let (l, asl) = link.fail();
+                    return Err(InitTransportError::Link(Box::new((
+                        e.into(),
+                        l,
+                        asl,
+                        close::reason::GENERIC,
+                    ))));
                 }
             };
 
@@ -794,48 +814,57 @@ impl TransportManager {
         other_initial_sn: TransportSn,
         other_lease: Duration,
     ) -> ZResult<TransportUnicast> {
-        // First verify if the transport already exists
-        let init_result = {
-            let guard = zasynclock!(self.state.unicast.transports);
-            match guard.get(&config.zid) {
-                Some(transport) => {
-                    let transport = transport.clone();
-                    drop(guard);
-                    self.init_existing_transport_unicast(
-                        config,
-                        link,
-                        other_initial_sn,
-                        other_lease,
-                        transport,
-                    )
-                    .await
+        let mut link = link;
+        loop {
+            // First verify if the transport already exists
+            let init_result = {
+                let guard = zasynclock!(self.state.unicast.transports);
+                match guard.get(&config.zid) {
+                    Some(transport) => {
+                        let transport = transport.clone();
+                        drop(guard);
+                        self.init_existing_transport_unicast(
+                            config.clone(),
+                            link,
+                            other_initial_sn,
+                            other_lease,
+                            transport,
+                        )
+                        .await
+                    }
+                    None => {
+                        self.init_new_transport_unicast(
+                            config.clone(),
+                            link,
+                            other_initial_sn,
+                            other_lease,
+                            guard,
+                        )
+                        .await
+                    }
                 }
-                None => {
-                    self.init_new_transport_unicast(
-                        config,
-                        link,
-                        other_initial_sn,
-                        other_lease,
-                        guard,
-                    )
-                    .await
-                }
-            }
-        };
+            };
 
-        match init_result {
-            Ok(transport) => Ok(TransportUnicast(Arc::downgrade(&transport))),
-            Err(InitTransportError::Link(error)) => {
-                let (e, link, associated_link, reason) = *error;
-                let _ = link.close(Some(reason)).await;
-                if let Some(asl) = associated_link {
-                    let _ = asl.close(Some(reason)).await;
+            match init_result {
+                Ok(transport) => return Ok(TransportUnicast(Arc::downgrade(&transport))),
+                Err(InitTransportError::Link(error)) => {
+                    let (e, link, associated_link, reason) = *error;
+                    let _ = link.close(Some(reason)).await;
+                    if let Some(asl) = associated_link {
+                        let _ = asl.close(Some(reason)).await;
+                    }
+                    return Err(e);
                 }
-                Err(e)
-            }
-            Err(InitTransportError::Transport((e, transport, reason))) => {
-                let _ = transport.close(reason).await;
-                Err(e)
+                Err(InitTransportError::Transport((e, transport, reason))) => {
+                    let _ = transport.close(reason).await;
+                    return Err(e);
+                }
+                // The existing transport is being deleted and did not take the link:
+                // wait until it has left the manager, then look up again.
+                Err(InitTransportError::Closed(unused_link, transport)) => {
+                    transport.deleted().await;
+                    link = *unused_link;
+                }
             }
         }
     }

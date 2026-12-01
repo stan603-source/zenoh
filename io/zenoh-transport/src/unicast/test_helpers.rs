@@ -148,6 +148,8 @@ impl TransportUnicastTrait for MockTransportUnicastInner {
         Ok(())
     }
 
+    async fn deleted(&self) {}
+
     fn add_debug_fields<'a, 'b: 'a, 'c>(
         &self,
         s: &'c mut DebugStruct<'a, 'b>,

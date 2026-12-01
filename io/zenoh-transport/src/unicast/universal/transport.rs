@@ -23,6 +23,7 @@ use std::{
 
 use async_trait::async_trait;
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
+use tokio_util::sync::CancellationToken;
 use zenoh_core::{zasynclock, zcondfeat, zread, zwrite};
 use zenoh_link::Link;
 use zenoh_protocol::{
@@ -39,7 +40,9 @@ use crate::{
     unicast::{
         authentication::TransportAuthId,
         link::{LinkUnicastWithOpenAck, TransportLinkUnicastDirection},
-        transport_unicast_inner::{AddLinkResult, TransportStatus, TransportUnicastTrait},
+        transport_unicast_inner::{
+            AddLinkError, AddLinkResult, TransportStatus, TransportUnicastTrait,
+        },
         universal::link::TransportLinkUnicastUniversal,
         TransportConfigUnicast,
     },
@@ -96,6 +99,10 @@ pub(crate) struct TransportUnicastUniversal {
     pub(super) callback: Arc<ClosableCallback>,
     // Mutex for notification
     pub(super) status: Arc<AsyncMutex<TransportStatus>>,
+    // Set by the first delete(), which removes the transport from the manager
+    removed: Arc<AtomicBool>,
+    // Cancelled once the transport is closed and removed from the manager
+    deleted: CancellationToken,
     // Transport statistics
     #[cfg(feature = "stats")]
     pub(super) stats: zenoh_stats::TransportStats,
@@ -139,6 +146,8 @@ impl TransportUnicastUniversal {
             links: Arc::new(RwLock::new(TransportLinks::default())),
             callback: Arc::new(ClosableCallback::new()),
             status: Arc::new(AsyncMutex::new(TransportStatus::Uninitialized)),
+            removed: Arc::new(AtomicBool::new(false)),
+            deleted: CancellationToken::new(),
             #[cfg(feature = "stats")]
             stats,
             #[cfg(feature = "shared-memory")]
@@ -178,12 +187,20 @@ impl TransportUnicastUniversal {
         // We also drop the status_guard, to avoid deadlock due to different lock acquisition order in init_existing_transport unicast.
         // The lock is no longer needed at this point, as we have already marked the transport as not alive and taken the callback to notify it of the closure.
         drop(status_guard);
-        let _ = self.manager.del_transport_unicast(&self.config.zid).await;
+        // Only the first delete() removes the transport: a later one could otherwise remove a
+        // new transport with the same peer. Then let a link establishment that found this
+        // closed transport create a new one.
+        if !self.removed.swap(true, Ordering::AcqRel) {
+            let _ = self.manager.del_transport_unicast(&self.config.zid).await;
+            self.deleted.cancel();
+        }
         Ok(())
     }
 
     pub(crate) async fn del_link(&self, link: Link) -> ZResult<()> {
-        // Try to remove the link
+        // Remove the link under the status lock, which add_link holds while adding a link:
+        // a transport left without links is closed before a new link can join it.
+        let mut status_guard = self.get_status().await;
         let Some((is_last, stl, associated_link)) = zwrite!(self.links).remove_link(&link) else {
             bail!(
                 "Can not delete Link {} with peer: {}",
@@ -191,11 +208,16 @@ impl TransportUnicastUniversal {
                 self.config.zid
             )
         };
+        if is_last {
+            *status_guard = TransportStatus::Closed;
+        }
+        drop(status_guard);
 
         // Notify the callback
+        let mut notify_res = Ok(());
         if let Some(callback) = self.callback.get().cloned() {
             let associated_link = associated_link.clone();
-            tokio::task::spawn_blocking(move || {
+            notify_res = tokio::task::spawn_blocking(move || {
                 callback.del_link(link);
                 if let Some(asl) = &associated_link {
                     callback.del_link(Link::new_unicast(
@@ -205,7 +227,7 @@ impl TransportUnicastUniversal {
                     ));
                 }
             })
-            .await?;
+            .await;
         }
 
         // Associated link must also be closed. run both close calls, return whichever failed first
@@ -217,16 +239,19 @@ impl TransportUnicastUniversal {
         };
         let (close_stl_res, close_asl_res) = tokio::join!(stl.close(), close_asl);
 
+        // Always delete a transport marked closed above, even if the callback failed
         if is_last {
             self.delete().await?;
         }
+        notify_res?;
         close_stl_res.and(close_asl_res)
     }
 
+    /// Returns `None` if the transport is closed.
     async fn sync(
         &self,
         initial_sn_rx: TransportSn,
-    ) -> ZResult<AsyncMutexGuard<'_, TransportStatus>> {
+    ) -> ZResult<Option<AsyncMutexGuard<'_, TransportStatus>>> {
         // Mark the transport as alive and keep the lock
         // to avoid concurrent new_transport and closing/closed notifications
         let mut status_guard = zasynclock!(self.status);
@@ -241,13 +266,12 @@ impl TransportUnicastUniversal {
                     c.sync(csn)?;
                 }
                 *status_guard = TransportStatus::Alive;
-                Ok(status_guard)
+                Ok(Some(status_guard))
             }
-            TransportStatus::Alive => Ok(status_guard),
+            TransportStatus::Alive => Ok(Some(status_guard)),
             TransportStatus::Closed => {
-                let e = zerror!("Transport with peer {} is closed", self.config.zid);
-                tracing::trace!("{}", e);
-                Err(e.into())
+                tracing::trace!("Transport with peer {} is closed", self.config.zid);
+                Ok(None)
             }
         }
     }
@@ -266,7 +290,9 @@ impl TransportUnicastTrait for TransportUnicastUniversal {
     ) -> AddLinkResult {
         // sync the RX sequence number
         let status_guard = match self.sync(other_initial_sn).await {
-            Ok(status_guard) => status_guard,
+            Ok(Some(status_guard)) => status_guard,
+            // The transport is being deleted: give the link back for a new transport
+            Ok(None) => return Err(AddLinkError::Closed(link)),
             Err(e) => {
                 tracing::error!(
                     "Error syncing transport with peer {}: {}",
@@ -274,7 +300,7 @@ impl TransportUnicastTrait for TransportUnicastUniversal {
                     e
                 );
                 let (l, asl) = link.fail();
-                return Err((e, l, asl, close::reason::GENERIC));
+                return Err((e, l, asl, close::reason::GENERIC).into());
             }
         };
 
@@ -301,7 +327,7 @@ impl TransportUnicastTrait for TransportUnicastUniversal {
                     limit
                 );
                 let (l, asl) = link.fail();
-                return Err((e.into(), l, asl, close::reason::MAX_LINKS));
+                return Err((e.into(), l, asl, close::reason::MAX_LINKS).into());
             }
         }
 
@@ -425,6 +451,10 @@ impl TransportUnicastTrait for TransportUnicastUniversal {
 
     async fn close_link(&self, link: Link) -> ZResult<()> {
         self.del_link(link).await
+    }
+
+    async fn deleted(&self) {
+        self.deleted.cancelled().await
     }
 
     fn get_links(&self) -> Vec<Link> {
